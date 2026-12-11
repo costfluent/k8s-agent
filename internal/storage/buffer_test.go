@@ -208,3 +208,44 @@ func TestBuffer_HoldsOnlyTheWindowsItBuffered(t *testing.T) {
 		t.Fatal("an unreadable buffer must be reported, not read as empty")
 	}
 }
+
+// A volume reused under another cluster's token still holds the earlier cluster's reports, which
+// the API refuses as the wrong cluster for the new token: they are dropped, the new cluster's kept.
+func TestBuffer_DropOtherClustersKeepsOnlyTheClustersReports(t *testing.T) {
+	dir := t.TempDir()
+	b, err := Open(dir, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.now = func() time.Time { return base.Add(10 * time.Hour) }
+	for h, cluster := range map[int]string{1: "old", 2: "new", 3: "old"} {
+		r := report(h)
+		r.ClusterID = cluster
+		if err := b.Put(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unreadable := base.Add(4*time.Hour).Format(nameTimeLayout) + "_" + base.Add(5*time.Hour).Format(nameTimeLayout) + suffix
+	if err := os.WriteFile(filepath.Join(dir, bufferDir, unreadable), []byte("not gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(metrics.BufferDropped.WithLabelValues("other_cluster"))
+
+	dropped, err := b.DropOtherClusters("new")
+	if err != nil || dropped != 2 {
+		t.Fatalf("DropOtherClusters = %d, %v, want 2 dropped", dropped, err)
+	}
+	if got := testutil.ToFloat64(metrics.BufferDropped.WithLabelValues("other_cluster")) - before; got != 2 {
+		t.Fatalf("other_cluster drops counted = %v, want 2", got)
+	}
+	if n, _ := b.Len(); n != 2 {
+		t.Fatalf("len = %d, want the new cluster's report and the unreadable one, which the API judges", n)
+	}
+	e, ok, err := b.Oldest()
+	if err != nil || !ok || !e.WindowStart.Equal(base.Add(2*time.Hour)) {
+		t.Fatalf("oldest = %+v %v %v, want the new cluster's window", e, ok, err)
+	}
+	if got := testutil.ToFloat64(metrics.BufferReports); got != 2 {
+		t.Fatalf("buffer gauge = %v, want 2", got)
+	}
+}

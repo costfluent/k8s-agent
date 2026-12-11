@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,10 +51,10 @@ func (h *harness) k3sCluster(name string) string {
 		// -v also removes the anonymous volumes the image declares, which hold the cluster's state.
 		h.removeOrFail("k3s container "+name, "docker rm -f -v "+name,
 			func(ctx context.Context) ([]byte, error) {
-				return exec.CommandContext(ctx, "docker", "rm", "-f", "-v", name).CombinedOutput()
+				return command(ctx, "docker", "rm", "-f", "-v", name).CombinedOutput()
 			},
 			func(ctx context.Context) (bool, error) {
-				out, err := exec.CommandContext(ctx, "docker", "container", "inspect", name).CombinedOutput()
+				out, err := command(ctx, "docker", "container", "inspect", name).CombinedOutput()
 				if err == nil {
 					return false, nil
 				}

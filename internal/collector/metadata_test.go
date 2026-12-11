@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
@@ -744,5 +746,132 @@ func TestConvertNode_GPUMapsWithinTheAPIsCaps(t *testing.T) {
 	}
 	if !reflect.DeepEqual(n.GPUResources, want) {
 		t.Errorf("gpu_resources = %v, want the first %d fitting names in order: %v", n.GPUResources, v1.MaxGPUMapEntries, want)
+	}
+}
+
+// The pod cache is cluster-wide, so what one namespace's pods carry must not grow it without
+// bound: it keeps per pod only the labels a report can send, the same ones a report keeps, and
+// counts the rest as dropped each time a report reads the pod, as it did when the report trimmed.
+func TestMetadata_PodCacheKeepsNoMoreLabelsThanAReportSends(t *testing.T) {
+	labels := manyLabels(5000)
+	labels["example.com/a-long-value"] = strings.Repeat("v", v1.MaxMapValueLength+1)
+	labels[strings.Repeat("k", v1.MaxMapKeyLength+1)] = "v"
+	pod := runningPod("tenant", "heavy", "n1", nil, labels, nil, corev1.Container{Name: "c"})
+
+	before := dropped(t, "pod_labels")
+	m := startMetadata(t, &config.Config{}, pod)
+
+	for _, obj := range m.pods.List() {
+		cached := obj.(*cachedPod)
+		assertFitsTheAPI(t, "cached pod labels", cached.Labels)
+		if len(cached.Labels) != v1.MaxMapEntries {
+			t.Fatalf("cached %d labels, want the %d a report sends", len(cached.Labels), v1.MaxMapEntries)
+		}
+	}
+	pods, err := m.Pods(context.Background())
+	if err != nil || len(pods) != 1 {
+		t.Fatalf("pods = %v, %v", pods, err)
+	}
+	if want := fitMap(labels, "test"); !maps.Equal(pods[0].Labels, want) {
+		t.Errorf("a report sends other labels than it did when it trimmed at send time")
+	}
+	if d := dropped(t, "pod_labels") - before; d != float64(len(labels)-v1.MaxMapEntries) {
+		t.Errorf("pod_labels drops = %v, want %d", d, len(labels)-v1.MaxMapEntries)
+	}
+	if _, err := m.Pods(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := dropped(t, "pod_labels") - before; d != float64(2*(len(labels)-v1.MaxMapEntries)) {
+		t.Errorf("pod_labels drops after a second read = %v, want them counted again", d)
+	}
+}
+
+// A pod with no more labels than a report holds keeps every one that fits and drops the over-long
+// ones, counted once per read; an allowlist naming a key twice keeps and counts it once; a pod whose
+// every label is over-long sends none.
+func TestMetadata_PodCacheDropsOnlyTheLabelsThatDoNotFit(t *testing.T) {
+	long := strings.Repeat("v", v1.MaxMapValueLength+1)
+	for _, tc := range []struct {
+		name    string
+		cfg     *config.Config
+		labels  map[string]string
+		want    map[string]string
+		dropped float64
+	}{
+		{"some over-long", &config.Config{}, map[string]string{"app": "web", "note": long, strings.Repeat("k", v1.MaxMapKeyLength+1): "v"},
+			map[string]string{"app": "web"}, 2},
+		{"an allowlist naming a key twice", &config.Config{AllowedLabels: []string{"app", "app", "team"}}, map[string]string{"app": "web", "team": "core", "other": "x"},
+			map[string]string{"app": "web", "team": "core"}, 0},
+		{"an allowlisted key twice, over-long", &config.Config{AllowedLabels: []string{"note", "note"}}, map[string]string{"note": long},
+			nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := dropped(t, "pod_labels")
+			m := startMetadata(t, tc.cfg, runningPod("shop", "web-1", "n1", nil, tc.labels, nil, corev1.Container{Name: "web"}))
+			pods, err := m.Pods(context.Background())
+			if err != nil || len(pods) != 1 {
+				t.Fatalf("pods = %v, %v", pods, err)
+			}
+			if !maps.Equal(pods[0].Labels, tc.want) || (tc.want == nil) != (pods[0].Labels == nil) {
+				t.Errorf("labels = %v, want %v", pods[0].Labels, tc.want)
+			}
+			if d := dropped(t, "pod_labels") - before; d != tc.dropped {
+				t.Errorf("pod_labels drops = %v, want %v", d, tc.dropped)
+			}
+		})
+	}
+}
+
+// Only a Running pod is sent, so the cache asks the API server for Running pods alone: pending,
+// finished and failed pods, which a namespace tenant can create without bound, never reach it.
+// Every page of the list and the watch carry the selector.
+func TestMetadata_ListsAndWatchesRunningPodsOnly(t *testing.T) {
+	var mu sync.Mutex
+	var selectors []string
+	record := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		selectors = append(selectors, s)
+	}
+	served := &pagedPods{}
+	for i := range listPageSize + 1 {
+		served.pods = append(served.pods, *richPod(i))
+	}
+	_, _ = startMetadataWith(t, &config.Config{}, func(c *fake.Clientset) {
+		c.PrependReactor("list", "pods", served.react)
+		c.PrependWatchReactor("pods", func(action clienttesting.Action) (bool, watch.Interface, error) {
+			record("watch " + action.(clienttesting.WatchActionImpl).WatchRestrictions.Fields.String())
+			return false, nil, nil
+		})
+	})
+
+	served.mu.Lock()
+	calls := slices.Clone(served.calls)
+	served.mu.Unlock()
+	if len(calls) < 2 {
+		t.Fatalf("listed in %d pages, want at least 2", len(calls))
+	}
+	for i, opts := range calls {
+		if opts.FieldSelector != "status.phase=Running" {
+			t.Errorf("list page %d asked with field selector %q, want status.phase=Running", i, opts.FieldSelector)
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		mu.Lock()
+		n := len(selectors)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the pod informer never watched")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, s := range selectors {
+		if s != "watch status.phase=Running" {
+			t.Errorf("watched pods with %q, want status.phase=Running", s)
+		}
 	}
 }

@@ -340,3 +340,45 @@ func TestAdvice_UnauthorizedSaysWhyATokenStopsAndHowToReplaceIt(t *testing.T) {
 		}
 	}
 }
+
+// The API answers 409 both for another agent reporting the cluster, which repeats for the report, and
+// for a write that lost its concurrency retries, which says retryable: only the first drops the report.
+func TestClient_KeepsAReportRefusedWithARetryableConflict(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    Outcome
+		blamed  bool
+		advised string
+	}{
+		{"concurrency conflict", `{"title":"Conflict","status":409,"code":"concurrency_conflict","retryable":true}`, Retry, false, "retrying with backoff"},
+		{"another agent", `{"title":"Conflict","status":409,"code":"conflict","retryable":false}`, Rejected, true, "run one agent per cluster"},
+		{"no problem body", ``, Rejected, true, "run one agent per cluster"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			u, _ := url.Parse(srv.URL)
+			body, err := storage.Encode(sampleReport(10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := NewClient(u, "cf_org_x", "0.2.0", nil, nil).Send(context.Background(), body)
+			if res.Outcome != tc.want || res.Status != http.StatusConflict {
+				t.Fatalf("result = %+v, want outcome %v", res, tc.want)
+			}
+			advice := Advice(res)
+			if !strings.Contains(advice, tc.advised) {
+				t.Fatalf("Advice = %q, want it to contain %q", advice, tc.advised)
+			}
+			if got := strings.Contains(advice, "another agent"); got != tc.blamed {
+				t.Fatalf("Advice = %q blames another agent: %v, want %v", advice, got, tc.blamed)
+			}
+		})
+	}
+}

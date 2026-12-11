@@ -41,7 +41,7 @@ var (
 
 	BufferDropped = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "costfluent_agent_buffer_dropped_total",
-		Help: "Reports dropped from the buffer by reason (age, size, rejected).",
+		Help: "Reports dropped from the buffer by reason (age, size, rejected, other_cluster).",
 	}, []string{"reason"})
 
 	MapEntriesDropped = promauto.NewCounterVec(prometheus.CounterOpts{

@@ -1281,3 +1281,107 @@ func TestMain_ExitsNonZeroWithTheCause(t *testing.T) {
 		t.Fatalf("output = %q, want the configuration error on stderr", out)
 	}
 }
+
+// A token for another cluster on a volume that still buffers the earlier cluster's reports: the API
+// refuses each of them as the wrong cluster, and that refusal stops all sending, so they are dropped
+// at start and the new cluster's own reports stay to be sent.
+func TestRun_DropsBufferedReportsOfTheClusterItNoLongerReports(t *testing.T) {
+	dir := t.TempDir()
+	validEnv(t, dir)
+	t.Setenv("COSTFLUENT_CLUSTER_ID", "")
+	if err := os.WriteFile(filepath.Join(dir, "cluster-id"), []byte("old-cluster\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buffer, err := storage.Open(dir, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hour := time.Now().UTC().Truncate(time.Hour)
+	for i, cluster := range []string{"old-cluster", "test-cluster"} {
+		start := hour.Add(time.Duration(i-3) * time.Hour)
+		if err := buffer.Put(v1.Report{SchemaVersion: 1, ClusterID: cluster, WindowStart: start, WindowEnd: start.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := run(t.Context()); !errors.Is(err, rest.ErrNotInCluster) {
+		t.Fatalf("err = %v, want rest.ErrNotInCluster wrapped", err)
+	}
+	entry, ok, err := buffer.Oldest()
+	if err != nil || !ok || !entry.WindowStart.Equal(hour.Add(-2*time.Hour)) {
+		t.Fatalf("oldest = %+v %v %v, want the token's cluster's report first", entry, ok, err)
+	}
+	if n, _ := buffer.Len(); n != 1 {
+		t.Fatalf("buffered reports = %d, want only the token's cluster's", n)
+	}
+}
+
+// A report of another cluster the start cannot drop would have the API refuse it and stop all
+// sending, so the agent stops with the cause instead of starting beside it.
+func TestRun_ReportsABufferedReportOfAnotherClusterItCannotDrop(t *testing.T) {
+	dir := t.TempDir()
+	validEnv(t, dir)
+	buffer, err := storage.Open(dir, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	if err := buffer.Put(v1.Report{SchemaVersion: 1, ClusterID: "old-cluster", WindowStart: start, WindowEnd: start.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	// The buffer turns read-only while the token is checked: after run's own write probe, before the drop.
+	bufferDir := filepath.Join(dir, "buffer")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/me" {
+			if err := os.Chmod(bufferDir, 0o500); err != nil {
+				t.Error(err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(agentToken))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { _ = os.Chmod(bufferDir, 0o700) })
+	t.Setenv("COSTFLUENT_API_ENDPOINT", srv.URL)
+
+	if err := run(t.Context()); err == nil || !strings.Contains(err.Error(), "dropping buffered report") {
+		t.Fatalf("err = %v, want the report it could not drop", err)
+	}
+	if n, _ := buffer.Len(); n != 1 {
+		t.Fatalf("buffered reports = %d, want the report it could not drop kept", n)
+	}
+}
+
+// A start that could not ask the API settles on a cluster nobody verified: the kept id may be stale
+// after a failed save, or agent.clusterID mistyped. Its buffered reports are kept for the API to
+// judge, since dropping them on that guess loses the cluster's own reports for good.
+func TestRun_KeepsTheBufferWhenItCannotCheckTheTokensCluster(t *testing.T) {
+	for name, configured := range map[string]string{"kept cluster": "", "configured cluster": "old-cluster"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			validEnv(t, dir)
+			t.Setenv("COSTFLUENT_CLUSTER_ID", configured)
+			t.Setenv("COSTFLUENT_API_ENDPOINT", unreachableAPI(t))
+			if err := os.WriteFile(filepath.Join(dir, "cluster-id"), []byte("old-cluster\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			buffer, err := storage.Open(dir, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+			if err := buffer.Put(v1.Report{SchemaVersion: 1, ClusterID: "test-cluster", WindowStart: start, WindowEnd: start.Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := run(t.Context()); !errors.Is(err, rest.ErrNotInCluster) {
+				t.Fatalf("err = %v, want rest.ErrNotInCluster wrapped", err)
+			}
+			if n, _ := buffer.Len(); n != 1 {
+				t.Fatalf("buffered reports = %d, want the report kept while the cluster is unverified", n)
+			}
+		})
+	}
+}

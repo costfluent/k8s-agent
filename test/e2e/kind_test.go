@@ -141,7 +141,7 @@ func (h *harness) run(name string, args ...string) string {
 }
 
 func (h *harness) try(name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(h.ctx, name, args...)
+	cmd := command(h.ctx, name, args...)
 	cmd.Env = append(os.Environ(), "KUBECONFIG="+h.kubeconfig)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
@@ -151,7 +151,7 @@ func (h *harness) try(name string, args ...string) (string, error) {
 
 func (h *harness) apply(manifest string) {
 	h.t.Helper()
-	cmd := exec.CommandContext(h.ctx, "kubectl", "apply", "-f", "-")
+	cmd := command(h.ctx, "kubectl", "apply", "-f", "-")
 	cmd.Env = append(os.Environ(), "KUBECONFIG="+h.kubeconfig)
 	cmd.Stdin = strings.NewReader(manifest)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -256,10 +256,10 @@ func (h *harness) kindCluster(prefix, config string) string {
 		}
 		h.removeOrFail("kind cluster "+cluster, "kind delete cluster --name "+cluster,
 			func(ctx context.Context) ([]byte, error) {
-				return exec.CommandContext(ctx, "kind", "delete", "cluster", "--name", cluster).CombinedOutput()
+				return command(ctx, "kind", "delete", "cluster", "--name", cluster).CombinedOutput()
 			},
 			func(ctx context.Context) (bool, error) {
-				out, err := exec.CommandContext(ctx, "kind", "get", "clusters").CombinedOutput()
+				out, err := command(ctx, "kind", "get", "clusters").CombinedOutput()
 				if err != nil {
 					return false, fmt.Errorf("kind get clusters: %w\n%s", err, out)
 				}
@@ -285,7 +285,7 @@ func (h *harness) buildImages(helpers ...string) {
 	h.t.Helper()
 	for _, name := range helpers {
 		dir := filepath.Join(h.dir, name)
-		build := exec.CommandContext(h.ctx, "go", "build", "-trimpath", "-o", filepath.Join(dir, name), "./test/e2e/"+name)
+		build := command(h.ctx, "go", "build", "-trimpath", "-o", filepath.Join(dir, name), "./test/e2e/"+name)
 		build.Dir = h.moduleRoot
 		build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
 		if out, err := build.CombinedOutput(); err != nil {
@@ -686,7 +686,7 @@ func (h *harness) awaitReportAfter(first v1.Report, stopped time.Time, within ti
 // postReceiver sends an empty POST to the receiver's path through the API server's service proxy.
 func (h *harness) postReceiver(path string) {
 	h.t.Helper()
-	cmd := exec.CommandContext(h.ctx, "kubectl", "create", "--raw", "/api/v1/namespaces/e2e/services/receiver:8080/proxy/"+path, "-f", "-")
+	cmd := command(h.ctx, "kubectl", "create", "--raw", "/api/v1/namespaces/e2e/services/receiver:8080/proxy/"+path, "-f", "-")
 	cmd.Env = append(os.Environ(), "KUBECONFIG="+h.kubeconfig)
 	cmd.Stdin = strings.NewReader("")
 	if out, err := cmd.CombinedOutput(); err != nil {

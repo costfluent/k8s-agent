@@ -20,7 +20,10 @@ type cachedPod struct {
 	Namespace, Name, Node, Phase string
 	OwnerKind, OwnerName         string
 	Labels, Annotations          map[string]string
-	Containers                   []ContainerSpec
+	// LabelsDropped counts the labels the agent may send that Labels leaves out to fit the API's
+	// caps, which a report counts as dropped each time it reads the pod.
+	LabelsDropped int
+	Containers    []ContainerSpec
 	// Claims names the claims the pod mounts; nil when none.
 	Claims []string
 }
@@ -63,10 +66,10 @@ func (m *Metadata) cachePod(p *corev1.Pod) *cachedPod {
 		Name:        p.Name,
 		Node:        intern(p.Spec.NodeName),
 		Phase:       intern(string(p.Status.Phase)),
-		Labels:      m.cachedLabels(p.Labels),
 		Annotations: cachedAnnotations(p.Annotations, m.cfg.AllowedAnnotations),
 		Claims:      podClaims(p),
 	}
+	c.Labels, c.LabelsDropped = m.cachedLabels(p.Labels)
 	ref := metav1.GetControllerOf(p)
 	if ref == nil && len(p.OwnerReferences) > 0 {
 		ref = &p.OwnerReferences[0]
@@ -138,30 +141,46 @@ func containerSpec(ct *corev1.Container) ContainerSpec {
 	}
 }
 
-// cachedLabels are the pod labels the agent may send: the allowlisted ones, or every label but the
-// revision and ordinal ones.
-func (m *Metadata) cachedLabels(l map[string]string) map[string]string {
-	var out map[string]string
-	put := func(k, v string) {
-		if out == nil {
-			out = make(map[string]string, len(l))
-		}
-		out[intern(k)] = intern(v)
-	}
+// cachedLabels are the pod labels the agent may send (the allowlisted ones, or every label but the
+// revision and ordinal ones) cut to the API's caps as fitMap cuts them, and how many it left out.
+// The cache is cluster-wide and a namespace tenant chooses its pods' labels, so it holds no more of
+// them than a report can carry.
+func (m *Metadata) cachedLabels(l map[string]string) (map[string]string, int) {
+	var keys []string
 	if len(m.cfg.AllowedLabels) > 0 {
 		for _, k := range m.cfg.AllowedLabels {
-			if v, ok := l[k]; ok {
-				put(k, v)
+			// An allowlist may name a key twice; the pod carries it once.
+			if _, ok := l[k]; ok && !slices.Contains(keys, k) {
+				keys = append(keys, k)
 			}
 		}
-		return out
-	}
-	for k, v := range l {
-		if !noisePodLabels[k] {
-			put(k, v)
+	} else {
+		for k := range l {
+			if !noisePodLabels[k] {
+				keys = append(keys, k)
+			}
 		}
 	}
-	return out
+	if len(keys) == 0 {
+		return nil, 0
+	}
+	if len(keys) > v1.MaxMapEntries {
+		slices.Sort(keys)
+	}
+	out := make(map[string]string, min(len(keys), v1.MaxMapEntries))
+	for _, k := range keys {
+		if len(out) == v1.MaxMapEntries {
+			break
+		}
+		if v := l[k]; utf16Len(k) <= v1.MaxMapKeyLength && utf16Len(v) <= v1.MaxMapValueLength {
+			out[intern(k)] = intern(v)
+		}
+	}
+	dropped := len(keys) - len(out)
+	if len(out) == 0 {
+		return nil, dropped
+	}
+	return out, dropped
 }
 
 func cachedAnnotations(a map[string]string, allowed []string) map[string]string {
