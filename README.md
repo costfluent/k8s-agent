@@ -44,9 +44,11 @@ describes.
 3. When a window closes (each UTC clock hour, plus a first window about two minutes after start) it
    buffers the report on the data directory and posts it, gzip JSON with a bearer token, to
    `POST {endpoint}/v1/kubernetes/reports`. The buffer keeps undelivered reports for 96 hours or
-   50 MB, oldest dropped first. A report refused with 400, 409, 410 or 413 is dropped, except one
-   whose window the API's clock has not reached yet; any other answer, including 422 for a
-   `schema_version` the API does not read yet, keeps it to retry.
+   50 MB, oldest dropped first, and a start drops the reports of any cluster but the one it reports
+   for, as after a token for another cluster on the same volume. A report refused with 400, 409,
+   410 or 413 is dropped, except one whose window the API's clock has not reached yet and a 409 the
+   API marks retryable; any other answer, including 422 for a `schema_version` the API does not
+   read yet, keeps it to retry.
 
 `api/v1/report.go` is the whole wire contract, and `api/v1/testdata/report.json` is a golden
 report. The chart README's table of what the agent reads and sends is kept in step with it.
@@ -94,7 +96,7 @@ serves:
 | `costfluent_agent_reports_total` | `result` (`accepted`, `rejected`, `unauthorized`, `retry`) | Report submissions. |
 | `costfluent_agent_report_bytes` | | Gzip report body size. |
 | `costfluent_agent_buffer_reports`, `costfluent_agent_buffer_bytes` | | Reports waiting in the buffer. |
-| `costfluent_agent_buffer_dropped_total` | `reason` (`age`, `size`, `rejected`) | Reports dropped from the buffer. |
+| `costfluent_agent_buffer_dropped_total` | `reason` (`age`, `size`, `rejected`, `other_cluster`) | Reports dropped from the buffer. |
 | `costfluent_agent_elapsed_seconds_total`, `costfluent_agent_credited_seconds_total` | | Seconds between successful polls, and the seconds of usage credited for them. Credited falls behind elapsed only when polls failed or were missed. |
 | `costfluent_agent_kubelet_body_truncated_total` | | Kubelet `/metrics/resource` bodies cut at 32 MiB; the node is left out of that poll and counted as an `error` scrape. |
 | `costfluent_agent_map_entries_dropped_total` | `map` (`node_labels`, `node_annotations`, `pod_labels`, `pod_annotations`, `namespace_labels`, `storage_class_annotations`, `claim_labels`) | Label and annotation entries left out to fit the API's caps, counted each time the map is read. |

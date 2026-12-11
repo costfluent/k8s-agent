@@ -33,7 +33,8 @@ const (
 	// Accepted: the API stored the report; remove it.
 	Accepted Outcome = iota
 	// Rejected: the API refused this report for good (400, 409, 410, 413); remove it. The sender
-	// retries a window_end refused as in the future instead (Result.refusedAsFuture).
+	// retries a window_end refused as in the future instead (Result.refusedAsFuture), and the
+	// client a 409 the API marks retryable.
 	Rejected
 	// Unauthorized: the token is wrong or lacks the capability (401, 403). Keep the report and stop
 	// sending until the agent restarts with a fixed token.
@@ -140,15 +141,25 @@ func (c *Client) classify(res *Result, resp *http.Response, body []byte) {
 		res.Outcome = Rejected
 	default:
 		res.Outcome = Retry
-		res.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), c.now())
 	}
-	var p v1.Problem
+	// Retryable is the API error's own flag: a 409 that lost a race with another write to the
+	// cluster says so, and repeats for no report, unlike another agent reporting the cluster.
+	var p struct {
+		v1.Problem
+		Retryable bool `json:"retryable"`
+	}
 	if json.Unmarshal(body, &p) == nil {
 		for _, e := range p.Errors {
 			res.Refused = append(res.Refused, e.Name)
 		}
+		if res.Outcome == Rejected && resp.StatusCode == http.StatusConflict && p.Retryable {
+			res.Outcome = Retry
+		}
 	}
-	res.Message = problemMessage(p, body)
+	if res.Outcome == Retry {
+		res.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), c.now())
+	}
+	res.Message = problemMessage(p.Problem, body)
 }
 
 // refusedAsFuture reports whether a 400 refusing window_end is the API's "in the future" refusal of
@@ -210,6 +221,9 @@ func Advice(res Result) string {
 	case http.StatusForbidden:
 		return "the token is not this cluster's token: use New token on the cluster in Costfluent, put that token in agent.token (or the secret in agent.secret), and restart the agent; buffered reports are kept and sent then"
 	case http.StatusConflict:
+		if res.Outcome == Retry {
+			return "another change to this cluster in Costfluent overlapped the report; retrying with backoff"
+		}
 		return "another agent instance reports this cluster for an overlapping window: run one agent per cluster, each with its own cluster's token"
 	case http.StatusGone:
 		return "this cluster was deleted in Costfluent: add it again with Add cluster on the Kubernetes page, and install its new token, or uninstall the agent"

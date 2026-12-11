@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
@@ -34,6 +35,11 @@ const (
 	cacheSyncTimeout       = 5 * time.Minute
 	listPageSize           = 500
 )
+
+// runningPods selects the pods a report can send. Pending, finished and failed pods, which anyone
+// who can create pods in a namespace can pile up, never reach the cluster-wide cache; a pod that
+// leaves Running is deleted from it by the watch.
+var runningPods = fields.OneTermEqualSelector("status.phase", string(corev1.PodRunning)).String()
 
 // Pod labels that identify a revision or an ordinal rather than a workload. They are never sent.
 var noisePodLabels = map[string]bool{
@@ -153,6 +159,7 @@ func (m *Metadata) Start(ctx context.Context) error {
 	pods := cache.NewSharedIndexInformer(pagedListWatch{&cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 			items, rv, err := listPages(ctx, opts, func(ctx context.Context, opts metav1.ListOptions) ([]corev1.Pod, metav1.ListMeta, error) {
+				opts.FieldSelector = runningPods
 				l, err := core.Pods("").List(ctx, opts)
 				if err != nil {
 					return nil, metav1.ListMeta{}, err
@@ -162,6 +169,7 @@ func (m *Metadata) Start(ctx context.Context) error {
 			return &cachedPodList{ListMeta: metav1.ListMeta{ResourceVersion: rv}, Items: items}, err
 		},
 		WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			opts.FieldSelector = runningPods
 			return core.Pods("").Watch(ctx, opts)
 		},
 	}}, &corev1.Pod{}, 0, cache.Indexers{})
@@ -404,7 +412,7 @@ func (m *Metadata) podInfo(ctx context.Context, pod *cachedPod, nsLabels map[str
 			Node:            pod.Node,
 			ControllerKind:  kind,
 			Controller:      name,
-			Labels:          fitMap(pod.Labels, "pod_labels"),
+			Labels:          podLabels(pod),
 			Annotations:     fitMap(pod.Annotations, "pod_annotations"),
 			NamespaceLabels: nsLabels[pod.Namespace],
 			Claims:          pod.Claims,
@@ -581,6 +589,15 @@ func fitMap(src map[string]string, mapName string) map[string]string {
 		return nil
 	}
 	return out
+}
+
+// podLabels is the pod's cached labels, already within the API's caps, counting those the cache
+// left out as dropped, as fitMap counts a map it trims on each read.
+func podLabels(pod *cachedPod) map[string]string {
+	if pod.LabelsDropped > 0 {
+		metrics.MapEntriesDropped.WithLabelValues("pod_labels").Add(float64(pod.LabelsDropped))
+	}
+	return pod.Labels
 }
 
 // fits reports whether m is within the map caps as it is, so fitMap can share it rather than copy.

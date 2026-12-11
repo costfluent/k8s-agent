@@ -113,6 +113,13 @@ func run(ctx context.Context) error {
 	}
 	cfg.ClusterID = clusterID
 	logger.Info("reporting for cluster", zap.String("cluster_id", cfg.ClusterID))
+	// Only a cluster the API named is sure enough to drop reports on: an offline start's cluster is
+	// the configured or kept id, either of which can be stale, and a drop cannot be undone.
+	if fromToken {
+		if _, err := buffer.DropOtherClusters(cfg.ClusterID); err != nil {
+			return err
+		}
+	}
 
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()

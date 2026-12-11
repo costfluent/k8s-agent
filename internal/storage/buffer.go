@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -146,6 +147,58 @@ func (b *Buffer) Remove(name string) error {
 		return fmt.Errorf("removing buffered report %s: %w", name, err)
 	}
 	return b.enforceLocked()
+}
+
+// DropOtherClusters removes every buffered report another cluster's id names, and returns how
+// many it removed. The API refuses such a report as the wrong cluster for the token, which stops
+// all sending, so a volume reused under a new cluster's token must not offer one. A report it
+// cannot read stays for the API to judge.
+func (b *Buffer) DropOtherClusters(clusterID string) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	files, err := b.listLocked()
+	if err != nil {
+		return 0, err
+	}
+	dropped := 0
+	for _, f := range files {
+		path := filepath.Join(b.dir, f.name)
+		cluster, err := reportCluster(path)
+		if err != nil {
+			b.logger.Warn("could not read a buffered report's cluster; keeping it", zap.String("file", f.name), zap.Error(err))
+			continue
+		}
+		if cluster == clusterID {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			return dropped, fmt.Errorf("dropping buffered report %s: %w", f.name, err)
+		}
+		dropped++
+		metrics.BufferDropped.WithLabelValues("other_cluster").Inc()
+		b.logger.Warn("dropped a buffered report of another cluster", zap.String("file", f.name), zap.String("report_cluster_id", cluster), zap.String("cluster_id", clusterID))
+	}
+	return dropped, b.enforceLocked()
+}
+
+// reportCluster reads the cluster id of the gzip report at path.
+func reportCluster(path string) (string, error) {
+	f, err := os.Open(path) //nolint:gosec // path is under the agent's own buffer directory
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		ClusterID string `json:"cluster_id"`
+	}
+	if err := json.NewDecoder(zr).Decode(&r); err != nil {
+		return "", err
+	}
+	return r.ClusterID, nil
 }
 
 // Len returns the number of buffered reports.
