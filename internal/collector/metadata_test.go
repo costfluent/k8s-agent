@@ -266,6 +266,54 @@ func TestMetadata_PodsFiltersAndResolvesControllers(t *testing.T) {
 	}
 }
 
+// A ReplicaSet or Job is followed to its controller reference wherever it sits in the owner list,
+// and to its first reference when none is a controller, the rule the pod's own owner follows.
+func TestMetadata_ResolveControllerPrefersTheOwnersController(t *testing.T) {
+	yes, no := true, false
+	gcOwner := metav1.OwnerReference{Kind: "ConfigMap", Name: "x"}
+	operator := metav1.OwnerReference{Kind: "Operator", Name: "op", Controller: &no}
+	deployment := metav1.OwnerReference{Kind: "Deployment", Name: "web", Controller: &yes}
+	cronJob := metav1.OwnerReference{Kind: "CronJob", Name: "nightly", Controller: &yes}
+
+	cases := []struct {
+		name      string
+		ownerKind string
+		owners    []metav1.OwnerReference
+		wantKind  string
+		wantName  string
+	}{
+		{"replicaset lists a non-controller before its deployment", "ReplicaSet", []metav1.OwnerReference{gcOwner, deployment}, "Deployment", "web"},
+		{"replicaset lists a false controller before its deployment", "ReplicaSet", []metav1.OwnerReference{operator, deployment}, "Deployment", "web"},
+		{"job lists a non-controller before its cronjob", "Job", []metav1.OwnerReference{gcOwner, cronJob}, "CronJob", "nightly"},
+		{"replicaset with only non-controller owners takes the first", "ReplicaSet", []metav1.OwnerReference{gcOwner, operator}, "ConfigMap", "x"},
+		{"job with only non-controller owners takes the first", "Job", []metav1.OwnerReference{operator, gcOwner}, "Operator", "op"},
+		{"replicaset with one controller owner", "ReplicaSet", []metav1.OwnerReference{deployment}, "Deployment", "web"},
+		{"replicaset with no owner stays the controller", "ReplicaSet", nil, "ReplicaSet", "owned"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := metav1.ObjectMeta{Namespace: "ml", Name: "owned", OwnerReferences: tc.owners}
+			var owned interface{ GetName() string } = &appsv1.ReplicaSet{ObjectMeta: meta}
+			if tc.ownerKind == "Job" {
+				owned = &batchv1.Job{ObjectMeta: meta}
+			}
+			m := startMetadata(t, &config.Config{}, owned,
+				runningPod("ml", "pod", "n1", controllerRef(tc.ownerKind, "owned"), nil, nil, corev1.Container{Name: "c"}))
+
+			pods, err := m.Pods(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(pods) != 1 {
+				t.Fatalf("pods = %+v, want the one running pod", pods)
+			}
+			if pods[0].ControllerKind != tc.wantKind || pods[0].Controller != tc.wantName {
+				t.Errorf("controller = %s/%s, want %s/%s", pods[0].ControllerKind, pods[0].Controller, tc.wantKind, tc.wantName)
+			}
+		})
+	}
+}
+
 func TestMetadata_NamespaceLabelsCachedRefreshedAndKeptOnFailure(t *testing.T) {
 	cfg := &config.Config{CollectNamespaceLabels: true}
 	rnd := map[string]string{"cost-center": "rnd"}
