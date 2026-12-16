@@ -513,13 +513,27 @@ func (m *Metadata) resolveController(ctx context.Context, pod *cachedPod) (strin
 	}
 
 	resolved := owner{kind: kind, name: name}
-	if len(owners) > 0 {
-		resolved = owner{kind: owners[0].Kind, name: owners[0].Name}
+	if ref := controllerOrFirst(owners); ref != nil {
+		resolved = owner{kind: ref.Kind, name: ref.Name}
 	}
 	m.mu.Lock()
 	m.owners.put(key, resolved)
 	m.mu.Unlock()
 	return resolved.kind, resolved.name
+}
+
+// controllerOrFirst picks the reference cachePod would pick for a pod: the controller, else the first,
+// because an operator or a garbage-collection-only owner may be listed before the controller.
+func controllerOrFirst(owners []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range owners {
+		if owners[i].Controller != nil && *owners[i].Controller {
+			return &owners[i]
+		}
+	}
+	if len(owners) > 0 {
+		return &owners[0]
+	}
+	return nil
 }
 
 func (m *Metadata) ownersOf(ctx context.Context, namespace, kind, name string) ([]metav1.OwnerReference, error) {
