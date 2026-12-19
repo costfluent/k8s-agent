@@ -33,6 +33,8 @@ type Observation struct {
 	Unscraped map[string]string
 	// Duration is how long the poll took to collect.
 	Duration time.Duration
+	// KubernetesVersion is the API server's version last read, empty while none was.
+	KubernetesVersion string
 }
 
 type podKey struct{ namespace, name, node string }
@@ -69,6 +71,8 @@ type Aggregator struct {
 	// unscraped is the last reason of each node whose scrape failed in the window; one also in nodes
 	// was read at another poll and is not counted.
 	unscraped map[string]string
+	// kubernetesVersion is the last observation's, stamped on each report the window closes.
+	kubernetesVersion string
 }
 
 // NewAggregator opens the short first window at now. interval is the polling interval, used to
@@ -95,6 +99,7 @@ func (a *Aggregator) open(start, end time.Time) {
 // clock: an observation stands for the time since the previous one.
 func (a *Aggregator) Observe(obs Observation) []v1.Report {
 	now := obs.Time.UTC()
+	a.kubernetesVersion = obs.KubernetesVersion
 	if a.lastSample.IsZero() {
 		a.lastSample, a.lastDuration = maxTime(now, a.start), obs.Duration
 		return a.closeUntil(now)
@@ -222,14 +227,15 @@ func (a *Aggregator) closeWindow(end time.Time) (v1.Report, bool) {
 
 func (a *Aggregator) report(end time.Time) (v1.Report, bool) {
 	r := v1.Report{
-		SchemaVersion:   v1.SchemaVersion,
-		ClusterID:       a.clusterID,
-		AgentVersion:    a.version,
-		AgentInstanceID: a.instanceID,
-		WindowStart:     a.start,
-		WindowEnd:       end,
-		Nodes:           make([]v1.Node, 0, len(a.nodes)),
-		Pods:            make([]v1.Pod, 0, len(a.pods)),
+		SchemaVersion:     v1.SchemaVersion,
+		ClusterID:         a.clusterID,
+		AgentVersion:      a.version,
+		AgentInstanceID:   a.instanceID,
+		KubernetesVersion: a.kubernetesVersion,
+		WindowStart:       a.start,
+		WindowEnd:         end,
+		Nodes:             make([]v1.Node, 0, len(a.nodes)),
+		Pods:              make([]v1.Pod, 0, len(a.pods)),
 	}
 	for _, n := range a.nodes {
 		r.Nodes = append(r.Nodes, *n)

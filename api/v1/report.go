@@ -86,12 +86,16 @@ var UnscrapedReasons = []string{UnscrapedTLS, UnscrapedUnreachable, UnscrapedUna
 // first window after start, which closes early; a window never crosses
 // midnight UTC.
 type Report struct {
-	SchemaVersion   int       `json:"schema_version"`
-	ClusterID       string    `json:"cluster_id"`
-	AgentVersion    string    `json:"agent_version"`
-	AgentInstanceID string    `json:"agent_instance_id"`
-	WindowStart     time.Time `json:"window_start"`
-	WindowEnd       time.Time `json:"window_end"`
+	SchemaVersion   int    `json:"schema_version"`
+	ClusterID       string `json:"cluster_id"`
+	AgentVersion    string `json:"agent_version"`
+	AgentInstanceID string `json:"agent_instance_id"`
+	// KubernetesVersion is the API server's version, as its /version names it (gitVersion, such as
+	// v1.34.2-eks-595af52), which tells whether a cloud charges extended support for the cluster. It
+	// says nothing about a workload. Absent until the agent has read it.
+	KubernetesVersion string    `json:"kubernetes_version,omitempty"`
+	WindowStart       time.Time `json:"window_start"`
+	WindowEnd         time.Time `json:"window_end"`
 	// UnscrapedNodes counts, by reason, the nodes seen in the window whose kubelet the agent could
 	// not read at any poll of it, so their usage and pods are missing from the window. It carries no
 	// node name and no error text. The agent always sends it, {} when it read every node; a report

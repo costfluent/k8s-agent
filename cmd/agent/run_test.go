@@ -259,8 +259,8 @@ func stubCluster(t *testing.T, apiURL string) {
 	inClusterConfig = func() (*rest.Config, error) { return &rest.Config{Host: apiURL}, nil }
 }
 
-// fakeKubernetes serves an empty cluster: node, pod, namespace, volume and storage class lists with
-// no items, and watches held open until the client leaves. With answer false every request hangs
+// fakeKubernetes serves an empty cluster: its version, node, pod, namespace, volume and storage class
+// lists with no items, and watches held open until the client leaves. With answer false every request hangs
 // instead, as an API server the agent cannot list from does.
 func fakeKubernetes(t *testing.T, answer bool) string {
 	t.Helper()
@@ -270,6 +270,10 @@ func fakeKubernetes(t *testing.T, answer bool) string {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/version" {
+			_, _ = w.Write([]byte(`{"major":"1","minor":"34","gitVersion":"v1.34.2-eks-595af52"}`))
+			return
+		}
 		if r.URL.Query().Get("watch") == "true" {
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -789,12 +793,15 @@ func TestCollectFunc_JoinsNodesPodsAndKubeletUsage(t *testing.T) {
 	kubelet := collector.NewKubeletCollector(srv.Client(), []corev1.NodeAddressType{corev1.NodeInternalIP}, 0, zap.NewNop())
 
 	now := time.Date(2026, 9, 23, 12, 0, 0, 0, time.UTC)
-	obs, err := collectFunc(metadata, kubelet)(ctx, now)
+	obs, err := collectFunc(metadata, kubelet, func() string { return "v1.34.2-eks-595af52" })(ctx, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !obs.Time.Equal(now) {
 		t.Errorf("time = %s, want the poll time", obs.Time)
+	}
+	if obs.KubernetesVersion != "v1.34.2-eks-595af52" {
+		t.Errorf("kubernetes version = %q, want the one last read", obs.KubernetesVersion)
 	}
 	if len(obs.Nodes) != 2 || obs.Nodes[0].Name != "node-a" || obs.Nodes[1].Name != "node-b" || obs.Nodes[1].InstanceType != "cx22" {
 		t.Errorf("nodes = %+v, want both nodes converted in name order", obs.Nodes)
