@@ -757,6 +757,11 @@ func check(body json.RawMessage, storageClass string) (v1.Report, string) {
 	if len(r.Nodes) == 0 {
 		return r, fmt.Sprintf("no nodes; unscraped_nodes %v", r.UnscrapedNodes)
 	}
+	// The API server's /version, which the chart's role grants nothing for: every authenticated
+	// client may read it.
+	if !strings.HasPrefix(r.KubernetesVersion, "v1.") {
+		return r, fmt.Sprintf("kubernetes_version %q, want the API server's version", r.KubernetesVersion)
+	}
 	var kubeSystem int
 	var cpu float64
 	for _, p := range r.Pods {

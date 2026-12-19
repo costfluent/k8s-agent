@@ -170,6 +170,9 @@ func run(ctx context.Context) error {
 		return err
 	}
 	kubelet := collector.NewKubeletCollector(kubeletClient, cfg.NodeAddressTypes, cfg.ScrapeConcurrency, logger)
+	// Read beside the polls, never in one, so a slow /version never delays a report.
+	serverVersion := collector.NewServerVersion(client, logger)
+	go serverVersion.Run(ctx)
 	metrics.Info.WithLabelValues(Version, cfg.ClusterID).Set(1)
 
 	a := &agent{
@@ -178,7 +181,7 @@ func run(ctx context.Context) error {
 		aggregator:   collector.NewAggregator(cfg.ClusterID, Version, instanceID, cfg.PollingInterval, time.Now()),
 		buffer:       buffer,
 		sender:       reporter.NewSender(buffer, reports, logger),
-		collect:      collectFunc(metadata, kubelet),
+		collect:      collectFunc(metadata, kubelet, serverVersion.Current),
 		now:          time.Now,
 		ready:        &ready,
 		logger:       logger,
@@ -424,9 +427,12 @@ func (a kubeletAuth) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.next.RoundTrip(r)
 }
 
-func collectFunc(metadata *collector.Metadata, kubelet *collector.KubeletCollector) func(context.Context, time.Time) (collector.Observation, error) {
+// collectFunc polls once and stamps the API server's version as kubernetesVersion last read it.
+func collectFunc(metadata *collector.Metadata, kubelet *collector.KubeletCollector, kubernetesVersion func() string) func(context.Context, time.Time) (collector.Observation, error) {
 	return func(ctx context.Context, now time.Time) (collector.Observation, error) {
-		return collector.Collect(ctx, metadata, kubelet, now)
+		obs, err := collector.Collect(ctx, metadata, kubelet, now)
+		obs.KubernetesVersion = kubernetesVersion()
+		return obs, err
 	}
 }
 

@@ -47,12 +47,13 @@ func atLimitsReport() Report {
 	full := fullMap()
 	gpuLabels, gpuResources := fullGPUMaps()
 	r := Report{
-		SchemaVersion:   SchemaVersion,
-		ClusterID:       "pve-dev",
-		AgentVersion:    "0.2.0",
-		AgentInstanceID: "6f1c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f",
-		WindowStart:     start,
-		WindowEnd:       start.Add(time.Hour),
+		SchemaVersion:     SchemaVersion,
+		ClusterID:         "pve-dev",
+		AgentVersion:      "0.2.0",
+		AgentInstanceID:   "6f1c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f",
+		KubernetesVersion: "v1.34.2-eks-" + strings.Repeat("f", 64-len("v1.34.2-eks-")),
+		WindowStart:       start,
+		WindowEnd:         start.Add(time.Hour),
 		UnscrapedNodes: map[string]int{
 			UnscrapedTLS: MaxNodes / 4, UnscrapedUnreachable: MaxNodes / 4,
 			UnscrapedUnauthorized: MaxNodes / 4, UnscrapedOther: MaxNodes / 4,

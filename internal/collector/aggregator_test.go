@@ -1,12 +1,14 @@
 package collector
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -666,5 +668,40 @@ func TestAggregator_SendsTheFirstVolumesByNamePastTheCap(t *testing.T) {
 	}
 	if d := testutil.ToFloat64(metrics.VolumesDropped) - before; d != 2 {
 		t.Errorf("volumes dropped = %v, want 2, counted when the window closes and not at its snapshot", d)
+	}
+}
+
+func TestReportCarriesTheServerVersion(t *testing.T) {
+	a := NewAggregator("c", "0.5.1", "id", 60*time.Second, t0)
+	first := obsAt(t0, []string{"n1"}, nil, nil)
+	a.Observe(first)
+	upgraded := obsAt(t0.Add(60*time.Second), []string{"n1"}, nil, nil)
+	upgraded.KubernetesVersion = "v1.34.2-eks-595af52"
+	a.Observe(upgraded)
+	last := obsAt(t0.Add(120*time.Second), []string{"n1"}, nil, nil)
+	last.KubernetesVersion = "v1.35.0-eks-3cfe7e1"
+	closed := a.Observe(last)
+	if len(closed) != 1 {
+		t.Fatalf("closed = %d", len(closed))
+	}
+	if got := closed[0].KubernetesVersion; got != "v1.35.0-eks-3cfe7e1" {
+		t.Errorf("kubernetes version = %q, want the last one read when the window closed", got)
+	}
+}
+
+func TestReportWithoutAServerVersion_LeavesTheFieldOut(t *testing.T) {
+	a := NewAggregator("c", "0.5.1", "id", 60*time.Second, t0)
+	a.Observe(obsAt(t0, []string{"n1"}, nil, nil))
+	a.Observe(obsAt(t0.Add(60*time.Second), []string{"n1"}, nil, nil))
+	closed := a.Observe(obsAt(t0.Add(120*time.Second), []string{"n1"}, nil, nil))
+	if len(closed) != 1 {
+		t.Fatalf("closed = %d", len(closed))
+	}
+	body, err := json.Marshal(closed[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "kubernetes_version") {
+		t.Errorf("a report with no version read names the field: %s", body)
 	}
 }
